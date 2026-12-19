@@ -1,83 +1,174 @@
-import os
-from dotenv import load_dotenv
-import discord
-from discord.ext import commands
-from discord import app_commands
+from __future__ import annotations
+
 import logging
-from logging.handlers import RotatingFileHandler
+from typing import Optional
 
-# --- Configuration avancée du logging ---
-# 1. Créer le logger principal
-logger = logging.getLogger()
-logger.setLevel(logging.INFO) # Niveau de log minimal à traiter
+import discord
+from discord import app_commands
+from discord.ext import commands
 
-# 2. Créer un formateur pour uniformiser le style des logs
-log_format = logging.Formatter('%(asctime)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s', datefmt='%d-%m-%Y %H:%M:%S')
+logger = logging.getLogger(__name__)
 
-# 3. Créer un handler pour la console (ce que tu vois dans PuTTY)
-console_handler = logging.StreamHandler()
-console_handler.setFormatter(log_format)
-logger.addHandler(console_handler)
+# Durées alignées sur l'interface Discord (en secondes)
+EXPIRATION_CHOICES: list[app_commands.Choice[int]] = [
+    app_commands.Choice(name="30 minutes", value=1800),
+    app_commands.Choice(name="1 heure", value=3600),
+    app_commands.Choice(name="6 heures", value=21600),
+    app_commands.Choice(name="12 heures", value=43200),
+    app_commands.Choice(name="1 jour", value=86400),
+    app_commands.Choice(name="7 jours", value=604800),
+    app_commands.Choice(name="Jamais", value=0),
+]
 
-# 4. Créer un handler pour les fichiers rotatifs (pour l'historique)
-# Crée jusqu'à 5 fichiers de 5MB chacun.
-file_handler = RotatingFileHandler('bot.log', maxBytes=5*1024*1024, backupCount=5, encoding='utf-8')
-file_handler.setFormatter(log_format)
-logger.addHandler(file_handler)
-
-load_dotenv()
-token = os.getenv('ASKAR_TOKEN')
-
-# --- Gestionnaire d'erreurs pour les commandes d'application ---
-async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    """Gestionnaire d'erreurs global pour les commandes d'application."""
-    # Si l'erreur est une CheckFailure (permission refusée), on l'ignore silencieusement.
-    # Le message d'erreur est déjà envoyé à l'utilisateur par le décorateur.
-    if isinstance(error, app_commands.CheckFailure):
-        logging.warning(f"Permission refusée pour la commande '/{interaction.command.name}' par {interaction.user} (ID: {interaction.user.id}).")
-        return
-    # Pour toutes les autres erreurs, on affiche le traceback complet.
-    logging.error(f"Une erreur non gérée est survenue pour la commande '/{interaction.command.name}':", exc_info=error)
+MAX_USES_CHOICES: list[app_commands.Choice[int]] = [
+    app_commands.Choice(name="Illimité", value=0),
+    app_commands.Choice(name="1 utilisation", value=1),
+    app_commands.Choice(name="5 utilisations", value=5),
+    app_commands.Choice(name="10 utilisations", value=10),
+    app_commands.Choice(name="25 utilisations", value=25),
+    app_commands.Choice(name="50 utilisations", value=50),
+    app_commands.Choice(name="100 utilisations", value=100),
+]
 
 
-class MyBot(commands.Bot):
-    async def setup_hook(self):
-        for extension in ['fun.random','fun.ping','fun.mimir','fun.poke','fun.sun','xp_system',
-                          'notifications.youtube_notifier', 'notifications.twitch_notifier',
-                          'twitch_follower', 'server.join_server', 'server.leave_server', 'moderation.kick',
-                          'moderation.ban', 'moderation.softban', 'moderation.tempban', 'moderation.unban',
-                          'moderation.warn', 'logs.log_core', 'logs.events_messages', 'logs.events_server',
-                          'logs.events_members', 'logs.events_voice', 'logs.events_commands', 'misc.music','misc.invite']:
-            await self.load_extension(f'cogs.{extension}')
-            logging.info(f'Loaded: cogs.{extension}')
+def _format_duration(seconds: int) -> str:
+    """Formate une durée en secondes de façon lisible en français."""
+    if seconds <= 0:
+        return "Jamais"
+    mapping = {
+        1800: "30 minutes",
+        3600: "1 heure",
+        21600: "6 heures",
+        43200: "12 heures",
+        86400: "1 jour",
+        604800: "7 jours",
+        2592000: "30 jours",
+    }
+    if seconds in mapping:
+        return mapping[seconds]
+    days, rem = divmod(seconds, 86400)
+    hours, _ = divmod(rem, 3600)
+    parts = []
+    if days:
+        parts.append(f"{days}j")
+    if hours:
+        parts.append(f"{hours}h")
+    return " ".join(parts) if parts else f"{seconds}s"
 
-    async def on_ready(self):
-        await bot.tree.sync()
-        logging.info(f'STARTING BOT !')
+
+class InviteCog(commands.Cog):
+    """Commandes utilitaires liées à la création d'invitations."""
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+
+    @app_commands.command(
+        name="invite",
+        description="Crée un nouveau lien d'invitation unique pour un salon.",
+    )
+    @app_commands.guild_only()
+    @app_commands.describe(
+        salon="Salon cible (par défaut : le salon actuel)",
+        expire_apres="Durée avant expiration (par défaut : 7 jours)",
+        max_utilisations="Nombre maximum d'utilisations (par défaut : illimité)",
+        role="Rôle facultatif (affiché à titre indicatif, non assigné auto par l'API standard)",
+    )
+    @app_commands.choices(
+        expire_apres=EXPIRATION_CHOICES,
+        max_utilisations=MAX_USES_CHOICES,
+    )
+    async def create_invite(
+        self,
+        interaction: discord.Interaction,
+        salon: Optional[discord.abc.GuildChannel] = None,
+        expire_apres: int = 604800,
+        max_utilisations: int = 0,
+        role: Optional[discord.Role] = None,
+    ) -> None:
+        """Génère une invitation Discord unique dans le salon demandé."""
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Cette commande doit être utilisée sur un serveur.",
+                ephemeral=True,
+            )
+            return
+
+        target_channel = salon or interaction.channel
+        if not isinstance(
+            target_channel,
+            (discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.ForumChannel),
+        ):
+            await interaction.response.send_message(
+                "Le salon sélectionné ne permet pas de créer une invitation.",
+                ephemeral=True,
+            )
+            return
+
+        # Vérification des permissions du bot sur le salon cible
+        bot_member = interaction.guild.me
+        if bot_member is None:
+            await interaction.response.send_message(
+                "Impossible de vérifier les permissions du bot.",
+                ephemeral=True,
+            )
+            return
+
+        perms = target_channel.permissions_for(bot_member)
+        if not (perms.create_instant_invite or perms.manage_guild):
+            await interaction.response.send_message(
+                f"Je n'ai pas la permission de créer une invitation dans {target_channel.mention}.",
+                ephemeral=True,
+            )
+            return
+
         try:
-            await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.playing, name =f"{bot.command_prefix}help"))
-        except:
-            logging.warning(f"Le status discord ne s'est pas initialisé correctement...")
+            # unique=True garantit la création d'un nouveau lien distinct même avec des paramètres identiques
+            invite = await target_channel.create_invite(
+                max_age=expire_apres,
+                max_uses=max_utilisations,
+                temporary=False,
+                unique=True,
+                reason=f"Invitation créée via /invite par {interaction.user} ({interaction.user.id})",
+            )
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                f"Permissions insuffisantes pour créer une invitation dans {target_channel.mention}.",
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException as exc:
+            logger.exception("Échec de création d'invitation dans %s", target_channel.id)
+            await interaction.response.send_message(
+                f"Erreur Discord lors de la création de l'invitation : `{exc}`",
+                ephemeral=True,
+            )
+            return
 
-        logging.info(f'Lancé en tant que {self.user} !')
-        logging.info(f'Version de discord.py: {discord.__version__}')
-        
-    async def on_app_command_completion(self, interaction: discord.Interaction, command: app_commands.Command):
-        """Log l'utilisation de chaque commande d'application (slash command)."""
-        command_name = command.qualified_name
-        user = interaction.user
-        logging.info(f"Commande '/{command_name}' utilisée par {user} (ID: {user.id})")
+        embed = discord.Embed(
+            title="Nouvelle invitation créée",
+            description=invite.url,
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(name="Salon", value=target_channel.mention, inline=True)
+        embed.add_field(name="Expire après", value=_format_duration(expire_apres), inline=True)
+        embed.add_field(
+            name="Utilisations max",
+            value="Illimité" if max_utilisations == 0 else str(max_utilisations),
+            inline=True,
+        )
 
-    async def on_command_completion(self, ctx: commands.Context):
-        """Log l'utilisation de chaque commande à préfixe."""
-        command_name = ctx.command.qualified_name
-        user = ctx.author
-        logging.info(f"Commande '{ctx.prefix}{command_name}' utilisée par {user} (ID: {user.id})")
+        if role is not None:
+            embed.add_field(
+                name="Rôle (facultatif)",
+                value=f"{role.mention}\n-# Non appliqué automatiquement par l'API bot standard",
+                inline=False,
+            )
 
-intents = discord.Intents.all()
-bot = MyBot(command_prefix='.', intents=intents)
+        embed.set_footer(text=f"Demandé par {interaction.user}")
 
-# On attache le gestionnaire d'erreurs directement à l'arbre des commandes.
-bot.tree.on_error = on_app_command_error
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
-bot.run(token, log_handler=None) # On désactive le handler par défaut de discord.py car on a le nôtre
+
+async def setup(bot: commands.Bot) -> None:
+    """Point d'entrée d'extension pour discord.py."""
+    await bot.add_cog(InviteCog(bot))   
