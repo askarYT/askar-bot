@@ -17,7 +17,6 @@ EXPIRATION_CHOICES: list[app_commands.Choice[int]] = [
     app_commands.Choice(name="12 heures", value=43200),
     app_commands.Choice(name="1 jour", value=86400),
     app_commands.Choice(name="7 jours", value=604800),
-    app_commands.Choice(name="30 jours", value=2592000),
     app_commands.Choice(name="Jamais", value=0),
 ]
 
@@ -82,7 +81,7 @@ class InviteCog(commands.Cog):
         self,
         interaction: discord.Interaction,
         salon: Optional[discord.abc.GuildChannel] = None,
-        expire_apres: int = 2592000,
+        expire_apres: int = 604800,
         max_utilisations: int = 0,
         role: Optional[discord.Role] = None,
     ) -> None:
