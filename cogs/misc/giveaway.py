@@ -2,11 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import os
 import random
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
@@ -17,40 +16,13 @@ from pymongo import MongoClient
 
 logger = logging.getLogger(__name__)
 
-# Fuseau horaire par défaut pour l'interprétation des dates saisies dans la modale
 DEFAULT_TZ = ZoneInfo("Europe/Brussels")
 
 
-def _parse_datetime(raw: str, tz: ZoneInfo = DEFAULT_TZ) -> datetime:
-    """Parse une date/heure au format 'JJ/MM/AAAA HH:MM' (ou ISO) en datetime aware UTC."""
-    cleaned = raw.strip()
-    formats = ("%d/%m/%Y %H:%M", "%d/%m/%Y %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M")
-    dt: Optional[datetime] = None
-    for fmt in formats:
-        try:
-            dt = datetime.strptime(cleaned, fmt)
-            break
-        except ValueError:
-            continue
-
-    if dt is None:
-        dt = datetime.fromisoformat(cleaned)
-
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=tz)
-    return dt.astimezone(timezone.utc)
-
-
-def _format_remaining(end_utc: datetime, now_utc: datetime, tz: ZoneInfo = DEFAULT_TZ) -> str:
-    """Retourne 'Xj (JJ/MM/AAAA HH:MM)'."""
-    local_end = end_utc.astimezone(tz)
-    exact = local_end.strftime("%d/%m/%Y %H:%M")
-    delta_seconds = (end_utc - now_utc).total_seconds()
-    if delta_seconds <= 0:
-        return f"0 jour ({exact})"
-    days = math.ceil(delta_seconds / 86400)
-    unit = "jour" if days == 1 else "jours"
-    return f"{days} {unit} ({exact})"
+def _format_discord_timestamp(end_utc: datetime) -> str:
+    """Retourne le timestamp dynamique Discord (@time relatif + date/heure complète)."""
+    ts = int(end_utc.timestamp())
+    return f"<t:{ts}:R> (<t:{ts}:f>)"
 
 
 def build_giveaway_embed(
@@ -60,7 +32,6 @@ def build_giveaway_embed(
     cancelled: bool = False,
 ) -> discord.Embed:
     """Construit l'embed du giveaway selon son état."""
-    now_utc = datetime.now(timezone.utc)
     end_utc = datetime.fromisoformat(data["end_at"])
     participants: list[int] = data.get("participants", [])
     winners: list[int] = data.get("winners", [])
@@ -83,12 +54,13 @@ def build_giveaway_embed(
     if cancelled:
         lines.append("**Statut :** Annulé")
     elif ended:
-        lines.append(f"**Fin :** ({end_utc.astimezone(DEFAULT_TZ).strftime('%d/%m/%Y %H:%M')})")
+        ts = int(end_utc.timestamp())
+        lines.append(f"**Fin :** <t:{ts}:f> (<t:{ts}:R>)")
     else:
-        lines.append(f"**Temps restant :** {_format_remaining(end_utc, now_utc)}")
+        lines.append(f"**Temps restant :** {_format_discord_timestamp(end_utc)}")
 
     lines.append(f"**Hôte :** <@{data['host_id']}>")
-    lines.append(f"**Entrées (participants) :** {len(participants)}")
+    lines.append(f"**Participants :** {len(participants)}")
     lines.append(f"**Nombre de gagnants :** {data['winner_count']}")
 
     if ended and not cancelled:
@@ -164,8 +136,249 @@ class GiveawayView(discord.ui.View):
         await interaction.response.send_message(action_msg, ephemeral=True)
 
 
+class DateTimePickerView(discord.ui.View):
+    """Interface de sélection de date (fenêtre glissante de 14 jours) + heure."""
+
+    def __init__(
+        self,
+        cog: GiveawayCog,
+        *,
+        prize: str,
+        winner_count: int,
+        description: Optional[str],
+        channel: discord.abc.Messageable,
+        guild: discord.Guild,
+        host: discord.abc.User,
+        existing: Optional[dict[str, Any]] = None,
+        day_offset: int = 0,
+        selected_date: Optional[date] = None,
+        selected_hour: int = 20,
+        selected_minute: int = 0,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.prize = prize
+        self.winner_count = winner_count
+        self.description = description
+        self.channel = channel
+        self.guild = guild
+        self.host = host
+        self.existing = existing
+        self.day_offset = max(0, day_offset)
+
+        today_local = datetime.now(DEFAULT_TZ).date()
+        self.selected_date = selected_date or (today_local + timedelta(days=self.day_offset))
+        self.selected_hour = selected_hour
+        self.selected_minute = selected_minute
+
+        self._rebuild_components()
+
+    def _rebuild_components(self) -> None:
+        self.clear_items()
+
+        today_local = datetime.now(DEFAULT_TZ).date()
+        start_day = today_local + timedelta(days=self.day_offset)
+
+        # 1) Sélecteur de date (14 jours à partir de start_day)
+        date_options: list[discord.SelectOption] = []
+        for i in range(14):
+            d = start_day + timedelta(days=i)
+            iso = d.isoformat()
+            label = d.strftime("%a %d/%m/%Y")
+            if d == today_local:
+                label = f"Aujourd'hui ({d.strftime('%d/%m')})"
+            date_options.append(
+                discord.SelectOption(
+                    label=label[:100],
+                    value=iso,
+                    default=(d == self.selected_date),
+                )
+            )
+
+        date_select = discord.ui.Select(
+            placeholder="Choisir une date (calendrier 14j)",
+            options=date_options,
+            row=0,
+        )
+        date_select.callback = self._on_date_select  # type: ignore[method-assign]
+        self.add_item(date_select)
+
+        # 2) Sélecteur d'heure (00h à 23h)
+        hour_options = [
+            discord.SelectOption(
+                label=f"{h:02d}h",
+                value=str(h),
+                default=(h == self.selected_hour),
+            )
+            for h in range(24)
+        ]
+        hour_select = discord.ui.Select(
+            placeholder="Choisir l'heure",
+            options=hour_options,
+            row=1,
+        )
+        hour_select.callback = self._on_hour_select  # type: ignore[method-assign]
+        self.add_item(hour_select)
+
+        # 3) Sélecteur de minutes (par pas de 5 min)
+        minute_options = [
+            discord.SelectOption(
+                label=f"{m:02d} min",
+                value=str(m),
+                default=(m == self.selected_minute),
+            )
+            for m in range(0, 60, 5)
+        ]
+        minute_select = discord.ui.Select(
+            placeholder="Choisir les minutes",
+            options=minute_options,
+            row=2,
+        )
+        minute_select.callback = self._on_minute_select  # type: ignore[method-assign]
+        self.add_item(minute_select)
+
+        # 4) Boutons navigation + validation
+        prev_btn = discord.ui.Button(
+            label="Semaine -",
+            style=discord.ButtonStyle.secondary,
+            disabled=(self.day_offset <= 0),
+            row=3,
+        )
+        prev_btn.callback = self._on_prev_week  # type: ignore[method-assign]
+        self.add_item(prev_btn)
+
+        next_btn = discord.ui.Button(
+            label="Semaine +",
+            style=discord.ButtonStyle.secondary,
+            row=3,
+        )
+        next_btn.callback = self._on_next_week  # type: ignore[method-assign]
+        self.add_item(next_btn)
+
+        confirm_label = "Enregistrer la modification" if self.existing else "Valider et publier"
+        confirm_btn = discord.ui.Button(
+            label=confirm_label,
+            style=discord.ButtonStyle.success,
+            emoji="✅",
+            row=3,
+        )
+        confirm_btn.callback = self._on_confirm  # type: ignore[method-assign]
+        self.add_item(confirm_btn)
+
+    def _summary_text(self) -> str:
+        dt_local = datetime.combine(
+            self.selected_date,
+            time(hour=self.selected_hour, minute=self.selected_minute),
+            tzinfo=DEFAULT_TZ,
+        )
+        ts = int(dt_local.astimezone(timezone.utc).timestamp())
+        return (
+            f"**Prix :** {self.prize}\n"
+            f"**Gagnants :** {self.winner_count}\n"
+            f"**Date & heure sélectionnées :** <t:{ts}:f> (<t:{ts}:R>)"
+        )
+
+    async def _on_date_select(self, interaction: discord.Interaction) -> None:
+        self.selected_date = date.fromisoformat(interaction.data["values"][0])  # type: ignore[index]
+        self._rebuild_components()
+        await interaction.response.edit_message(content=self._summary_text(), view=self)
+
+    async def _on_hour_select(self, interaction: discord.Interaction) -> None:
+        self.selected_hour = int(interaction.data["values"][0])  # type: ignore[index]
+        self._rebuild_components()
+        await interaction.response.edit_message(content=self._summary_text(), view=self)
+
+    async def _on_minute_select(self, interaction: discord.Interaction) -> None:
+        self.selected_minute = int(interaction.data["values"][0])  # type: ignore[index]
+        self._rebuild_components()
+        await interaction.response.edit_message(content=self._summary_text(), view=self)
+
+    async def _on_prev_week(self, interaction: discord.Interaction) -> None:
+        self.day_offset = max(0, self.day_offset - 7)
+        self._rebuild_components()
+        await interaction.response.edit_message(content=self._summary_text(), view=self)
+
+    async def _on_next_week(self, interaction: discord.Interaction) -> None:
+        self.day_offset += 7
+        self._rebuild_components()
+        await interaction.response.edit_message(content=self._summary_text(), view=self)
+
+    async def _on_confirm(self, interaction: discord.Interaction) -> None:
+        dt_local = datetime.combine(
+            self.selected_date,
+            time(hour=self.selected_hour, minute=self.selected_minute),
+            tzinfo=DEFAULT_TZ,
+        )
+        end_utc = dt_local.astimezone(timezone.utc)
+        now_utc = datetime.now(timezone.utc)
+
+        if end_utc <= now_utc:
+            await interaction.response.send_message(
+                "La date et l'heure choisies doivent être dans le futur.",
+                ephemeral=True,
+            )
+            return
+
+        if self.existing is not None:
+            gid = self.existing["id"]
+            updated = self.cog.giveaways_collection.find_one_and_update(
+                {"id": gid, "status": "active"},
+                {
+                    "$set": {
+                        "prize": self.prize,
+                        "description": self.description,
+                        "winner_count": self.winner_count,
+                        "end_at": end_utc.isoformat(),
+                    }
+                },
+                return_document=True,
+            )
+            if not updated:
+                await interaction.response.edit_message(
+                    content="Ce giveaway n'est plus actif.",
+                    view=None,
+                )
+                return
+            await self.cog.refresh_giveaway_message(updated)
+            await interaction.response.edit_message(
+                content=f"Giveaway `{gid}` mis à jour.",
+                view=None,
+            )
+            return
+
+        giveaway_id = uuid.uuid4().hex[:8]
+        data: dict[str, Any] = {
+            "id": giveaway_id,
+            "guild_id": self.guild.id,
+            "channel_id": getattr(self.channel, "id", interaction.channel_id),
+            "message_id": None,
+            "host_id": self.host.id,
+            "prize": self.prize,
+            "description": self.description,
+            "winner_count": self.winner_count,
+            "end_at": end_utc.isoformat(),
+            "participants": [],
+            "winners": [],
+            "status": "active",
+            "created_at": now_utc.isoformat(),
+        }
+
+        embed = build_giveaway_embed(data)
+        view = GiveawayView(self.cog, giveaway_id, disabled=False)
+
+        msg = await self.channel.send(embed=embed, view=view)
+        data["message_id"] = msg.id
+        self.cog.giveaways_collection.insert_one(data)
+        self.cog.bot.add_view(view, message_id=msg.id)
+
+        await interaction.response.edit_message(
+            content=f"Giveaway créé (ID: `{giveaway_id}`).",
+            view=None,
+        )
+
+
 class GiveawayModal(discord.ui.Modal):
-    """Modale de création ou d'édition d'un giveaway."""
+    """Modale de saisie des infos du giveaway (puis ouverture du sélecteur date/heure)."""
 
     def __init__(
         self,
@@ -181,24 +394,12 @@ class GiveawayModal(discord.ui.Modal):
         default_prize = existing["prize"] if existing else ""
         default_winners = str(existing["winner_count"]) if existing else "1"
         default_desc = (existing.get("description") or "") if existing else ""
-        if existing:
-            end_local = datetime.fromisoformat(existing["end_at"]).astimezone(DEFAULT_TZ)
-            default_end = end_local.strftime("%d/%m/%Y %H:%M")
-        else:
-            default_end = ""
 
         self.prize_input = discord.ui.TextInput(
             label="Prix",
             placeholder="Ex: Nitro, clé jeu, rôle VIP...",
             default=default_prize,
             max_length=120,
-            required=True,
-        )
-        self.end_input = discord.ui.TextInput(
-            label="Date et heure de fin (JJ/MM/AAAA HH:MM)",
-            placeholder="Ex: 31/12/2026 20:00",
-            default=default_end,
-            max_length=32,
             required=True,
         )
         self.winners_input = discord.ui.TextInput(
@@ -218,7 +419,6 @@ class GiveawayModal(discord.ui.Modal):
         )
 
         self.add_item(self.prize_input)
-        self.add_item(self.end_input)
         self.add_item(self.winners_input)
         self.add_item(self.description_input)
 
@@ -237,23 +437,6 @@ class GiveawayModal(discord.ui.Modal):
             )
             return
 
-        try:
-            end_utc = _parse_datetime(self.end_input.value)
-        except Exception:
-            await interaction.response.send_message(
-                "Format de date/heure invalide. Utilise `JJ/MM/AAAA HH:MM` (ex: `31/12/2026 20:00`).",
-                ephemeral=True,
-            )
-            return
-
-        now_utc = datetime.now(timezone.utc)
-        if end_utc <= now_utc:
-            await interaction.response.send_message(
-                "La date et l'heure de fin doivent être dans le futur.",
-                ephemeral=True,
-            )
-            return
-
         if interaction.channel is None or interaction.guild is None:
             await interaction.response.send_message(
                 "Commande utilisable uniquement dans un salon de serveur.",
@@ -261,74 +444,42 @@ class GiveawayModal(discord.ui.Modal):
             )
             return
 
-        # Édition d'un giveaway existant
+        init_date: Optional[date] = None
+        init_hour = 20
+        init_minute = 0
         if self.existing is not None:
-            gid = self.existing["id"]
-            updated = self.cog.giveaways_collection.find_one_and_update(
-                {"id": gid, "status": "active"},
-                {
-                    "$set": {
-                        "prize": prize,
-                        "description": description,
-                        "winner_count": winner_count,
-                        "end_at": end_utc.isoformat(),
-                    }
-                },
-                return_document=True,
-            )
-            if not updated:
-                await interaction.response.send_message(
-                    "Ce giveaway n'est plus actif.",
-                    ephemeral=True,
-                )
-                return
+            end_local = datetime.fromisoformat(self.existing["end_at"]).astimezone(DEFAULT_TZ)
+            init_date = end_local.date()
+            init_hour = end_local.hour
+            init_minute = (end_local.minute // 5) * 5
 
-            await self.cog.refresh_giveaway_message(updated)
-            await interaction.response.send_message(
-                f"Giveaway `{gid}` mis à jour.",
-                ephemeral=True,
-            )
-            return
-
-        # Création d'un nouveau giveaway
-        giveaway_id = uuid.uuid4().hex[:8]
-        data: dict[str, Any] = {
-            "id": giveaway_id,
-            "guild_id": interaction.guild.id,
-            "channel_id": interaction.channel.id,
-            "message_id": None,
-            "host_id": interaction.user.id,
-            "prize": prize,
-            "description": description,
-            "winner_count": winner_count,
-            "end_at": end_utc.isoformat(),
-            "participants": [],
-            "winners": [],
-            "status": "active",
-            "created_at": now_utc.isoformat(),
-        }
-
-        embed = build_giveaway_embed(data)
-        view = GiveawayView(self.cog, giveaway_id, disabled=False)
-
-        msg = await interaction.channel.send(embed=embed, view=view)
-        data["message_id"] = msg.id
-        self.cog.giveaways_collection.insert_one(data)
-        self.cog.bot.add_view(view, message_id=msg.id)
+        picker = DateTimePickerView(
+            self.cog,
+            prize=prize,
+            winner_count=winner_count,
+            description=description,
+            channel=interaction.channel,
+            guild=interaction.guild,
+            host=interaction.user,
+            existing=self.existing,
+            selected_date=init_date,
+            selected_hour=init_hour,
+            selected_minute=init_minute,
+        )
 
         await interaction.response.send_message(
-            f"Giveaway créé (ID: `{giveaway_id}`).",
+            content=picker._summary_text(),
+            view=picker,
             ephemeral=True,
         )
 
 
 class GiveawayCog(commands.Cog):
-    """Gestion complète des giveaways avec MongoDB, modale, bouton toggle et tirage auto."""
+    """Gestion complète des giveaways avec MongoDB, modale, sélecteur date/heure et tirage auto."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
 
-        # Connexion MongoDB alignée sur XPSystem
         self.mongo_uri = os.getenv("MONGO_URI")
         if not self.mongo_uri:
             logger.error("Cog 'GiveawayCog': URI MongoDB non configurée.")
@@ -350,7 +501,6 @@ class GiveawayCog(commands.Cog):
         return lock
 
     async def cog_load(self) -> None:
-        """Réenregistre les vues persistantes et démarre la boucle de vérification."""
         active_giveaways = self.giveaways_collection.find({"status": "active"})
         for data in active_giveaways:
             message_id = data.get("message_id")
@@ -362,7 +512,6 @@ class GiveawayCog(commands.Cog):
             self.check_giveaways.start()
 
     def cog_unload(self) -> None:
-        """Arrête proprement la tâche et ferme le client MongoDB."""
         if self.check_giveaways.is_running():
             self.check_giveaways.cancel()
         self.client.close()
@@ -397,7 +546,6 @@ class GiveawayCog(commands.Cog):
             await msg.edit(embed=embed, view=view)
 
     async def finish_giveaway(self, giveaway_id: str) -> bool:
-        """Verrouille atomiquement le giveaway, tire au sort et annonce les gagnants."""
         async with self._get_lock(giveaway_id):
             claimed = self.giveaways_collection.find_one_and_update(
                 {"id": giveaway_id, "status": "active"},
@@ -440,7 +588,6 @@ class GiveawayCog(commands.Cog):
                         f"Le giveaway **{finished['prize']}** est terminé, mais il n'y avait aucun participant."
                     )
 
-            # Log optionnel via LogCore
             log_core = self.bot.get_cog("LogCore")
             guild = self.bot.get_guild(int(finished["guild_id"]))
             if log_core and guild:
@@ -505,13 +652,13 @@ class GiveawayCog(commands.Cog):
             await interaction.response.send_message("Aucun giveaway en cours.", ephemeral=True)
             return
 
-        now_utc = datetime.now(timezone.utc)
         lines = []
         for d in actives:
             end_utc = datetime.fromisoformat(d["end_at"])
+            ts = int(end_utc.timestamp())
             lines.append(
                 f"• **`{d['id']}`** — **{d['prize']}** (<#{d['channel_id']}>) — "
-                f"{len(d.get('participants', []))} entré(s) — {_format_remaining(end_utc, now_utc)}"
+                f"{len(d.get('participants', []))} participant(s) — <t:{ts}:R>"
             )
 
         embed = discord.Embed(
