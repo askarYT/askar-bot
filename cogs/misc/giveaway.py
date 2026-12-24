@@ -606,7 +606,7 @@ class GiveawayCog(commands.Cog):
                 if winners:
                     mentions = ", ".join(f"<@{uid}>" for uid in winners)
                     await msg.reply(
-                        f"🎉 Félicitations à {mentions} pour **{finished['prize']}** !",
+                        f"🎉 Félicitations à {mentions} pour avoir remporté : **{finished['prize']}** !",
                         allowed_mentions=discord.AllowedMentions(users=True),
                     )
                 else:
