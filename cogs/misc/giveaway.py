@@ -180,7 +180,7 @@ class GiveawayModal(discord.ui.Modal):
 
         default_prize = existing["prize"] if existing else ""
         default_winners = str(existing["winner_count"]) if existing else "1"
-        default_desc = existing.get("description") or ""
+        default_desc = (existing.get("description") or "") if existing else ""
         if existing:
             end_local = datetime.fromisoformat(existing["end_at"]).astimezone(DEFAULT_TZ)
             default_end = end_local.strftime("%d/%m/%Y %H:%M")
