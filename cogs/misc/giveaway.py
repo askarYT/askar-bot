@@ -135,9 +135,11 @@ class GiveawayView(discord.ui.View):
         await self.cog.refresh_giveaway_message(updated)
         await interaction.response.send_message(action_msg, ephemeral=True)
 
+FR_DAYS = ["Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim"]
+
 
 class DateTimePickerView(discord.ui.View):
-    """Interface de sélection de date (fenêtre glissante de 14 jours) + heure."""
+    """Interface de sélection de date (7 jours par page, en français) + heure."""
 
     def __init__(
         self,
@@ -173,30 +175,35 @@ class DateTimePickerView(discord.ui.View):
 
         self._rebuild_components()
 
+    def _format_day_label(self, d: date, today_local: date) -> str:
+        """Formate un jour en français sans dépendre de la locale du système."""
+        day_name = FR_DAYS[d.weekday()]
+        if d == today_local:
+            return f"Aujourd'hui ({day_name} {d.strftime('%d/%m')})"
+        if d == today_local + timedelta(days=1):
+            return f"Demain ({day_name} {d.strftime('%d/%m')})"
+        return f"{day_name} {d.strftime('%d/%m/%Y')}"
+
     def _rebuild_components(self) -> None:
         self.clear_items()
 
         today_local = datetime.now(DEFAULT_TZ).date()
         start_day = today_local + timedelta(days=self.day_offset)
 
-        # 1) Sélecteur de date (14 jours à partir de start_day)
+        # 1) Sélecteur de date (7 jours = 1 semaine)
         date_options: list[discord.SelectOption] = []
-        for i in range(14):
+        for i in range(7):
             d = start_day + timedelta(days=i)
-            iso = d.isoformat()
-            label = d.strftime("%a %d/%m/%Y")
-            if d == today_local:
-                label = f"Aujourd'hui ({d.strftime('%d/%m')})"
             date_options.append(
                 discord.SelectOption(
-                    label=label[:100],
-                    value=iso,
+                    label=self._format_day_label(d, today_local)[:100],
+                    value=d.isoformat(),
                     default=(d == self.selected_date),
                 )
             )
 
         date_select = discord.ui.Select(
-            placeholder="Choisir une date (calendrier 14j)",
+            placeholder=f"Choisir une date (semaine du {start_day.strftime('%d/%m')})",
             options=date_options,
             row=0,
         )
@@ -237,7 +244,16 @@ class DateTimePickerView(discord.ui.View):
         minute_select.callback = self._on_minute_select  # type: ignore[method-assign]
         self.add_item(minute_select)
 
-        # 4) Boutons navigation + validation
+        # 4) Boutons : Annuler (1er), Semaine -, Semaine +, Valider
+        cancel_btn = discord.ui.Button(
+            label="Annuler",
+            style=discord.ButtonStyle.danger,
+            emoji="✖️",
+            row=3,
+        )
+        cancel_btn.callback = self._on_cancel  # type: ignore[method-assign]
+        self.add_item(cancel_btn)
+
         prev_btn = discord.ui.Button(
             label="Semaine -",
             style=discord.ButtonStyle.secondary,
@@ -276,6 +292,14 @@ class DateTimePickerView(discord.ui.View):
             f"**Prix :** {self.prize}\n"
             f"**Gagnants :** {self.winner_count}\n"
             f"**Date & heure sélectionnées :** <t:{ts}:f> (<t:{ts}:R>)"
+        )
+
+    async def _on_cancel(self, interaction: discord.Interaction) -> None:
+        self.stop()
+        action = "Modification" if self.existing else "Création"
+        await interaction.response.edit_message(
+            content=f"{action} du giveaway annulée.",
+            view=None,
         )
 
     async def _on_date_select(self, interaction: discord.Interaction) -> None:
@@ -339,6 +363,7 @@ class DateTimePickerView(discord.ui.View):
                     view=None,
                 )
                 return
+            self.stop()
             await self.cog.refresh_giveaway_message(updated)
             await interaction.response.edit_message(
                 content=f"Giveaway `{gid}` mis à jour.",
@@ -370,6 +395,7 @@ class DateTimePickerView(discord.ui.View):
         data["message_id"] = msg.id
         self.cog.giveaways_collection.insert_one(data)
         self.cog.bot.add_view(view, message_id=msg.id)
+        self.stop()
 
         await interaction.response.edit_message(
             content=f"Giveaway créé (ID: `{giveaway_id}`).",
